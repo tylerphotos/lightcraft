@@ -318,3 +318,104 @@ fn preview_size_caps_slideshow_settings_preview() {
     assert!(job.slide.is_some());
     assert!(job.request.max_w.max(job.request.max_h) <= maximum, "{:?} > {maximum}", job.request);
 }
+
+/// Real slider/field input changes the shared preferences; invalid text and Escape do not.
+#[test]
+fn preview_size_settings_controls_support_keyboard_editing_and_cancellation() {
+    use std::time::Duration;
+    let mut h = crate::headless::Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()), [1000.0, 760.0], 1.0);
+    h.view.ctx.enable_accesskit();
+    let t = Duration::from_secs(20);
+    let ask = |h: &mut crate::headless::Headless, method, params| {
+        let r = h.request(method, params, t);
+        assert_eq!(r["ok"], true, "{r}");
+    };
+    ask(&mut h, "engine.execute", json!({"command": "app.settings", "params": {"tab": "performance"}}));
+    let tree = h.view.accesskit.as_ref().expect("Performance Settings produces an accessibility tree");
+    let accessible = |role, label| tree.nodes.iter().any(|(_, node)| node.role() == role && node.label() == Some(label));
+    assert!(accessible(egui::accesskit::Role::Slider, "Preview size (%)"));
+    assert!(accessible(egui::accesskit::Role::TextInput, "Pixel limit"));
+
+    ask(&mut h, "ui.clickWidget", json!({"id": "slider:settingsPreviewPercent", "fx": 0.2}));
+    assert!(h.app.ui.settings.preview_percent < 100);
+    let before = h.app.ui.settings.preview_percent;
+    // Native control requests leave idle frames between clicking and pressing a key.
+    // Focus must survive those frames, as it does while a person pauses to read the value.
+    for _ in 0..6 {
+        h.step();
+    }
+    ask(&mut h, "ui.key", json!({"key": "ArrowUp"}));
+    assert!(h.app.ui.settings.preview_percent > before, "the slider is keyboard adjustable");
+    for (text, expected, end) in [("1700", 1700, "Enter"), ("-1", 0, "Tab"), ("0", 0, "Enter"), ("invalid", 0, "Enter"), ("3200", 0, "Escape")] {
+        ask(&mut h, "ui.clickWidget", json!({"id": "field:settingsPreviewPixels"}));
+        ask(&mut h, "ui.key", json!({"key": "a", "cmd": true}));
+        ask(&mut h, "ui.text", json!({"text": text}));
+        ask(&mut h, "ui.key", json!({"key": end}));
+        assert_eq!(h.app.ui.settings.preview_limit, expected, "{text} + {end}");
+    }
+    let saved: crate::UiState = serde_json::from_value(serde_json::to_value(&h.app.ui).unwrap()).unwrap();
+    assert_eq!(saved.sanitized().settings, h.app.ui.settings);
+}
+
+/// A connected update replaces an in-progress field's stale draft before Return or Tab can commit it.
+#[test]
+fn preview_size_external_updates_replace_an_active_pixel_edit() {
+    use std::time::Duration;
+    let mut h = crate::headless::Headless::new(LightcraftApp::new(lightcraft_engine::Session::new(), Services::default()), [1000.0, 760.0], 1.0);
+    let t = Duration::from_secs(20);
+    let mut ask = |method, params| {
+        let r = h.request(method, params, t);
+        assert_eq!(r["ok"], true, "{r}");
+        r["result"].clone()
+    };
+    ask("engine.execute", json!({"command":"app.settings","params":{"tab":"performance"}}));
+    for end in ["Enter", "Tab"] {
+        ask("engine.execute", json!({"command":"app.previewSize","params":{"pixelLimit":987}}));
+        ask("ui.clickWidget", json!({"id":"field:settingsPreviewPixels"}));
+        ask("ui.key", json!({"key":"a","cmd":true}));
+        ask("ui.text", json!({"text":"1700"}));
+        ask("engine.execute", json!({"command":"app.previewSize","params":{"pixelLimit":1777}}));
+        ask("ui.key", json!({"key":end}));
+        assert_eq!(ask("engine.execute", json!({"command":"app.previewSize"}))["pixelLimit"], 1777, "{end}");
+    }
+}
+
+/// System Info describes the unlimited sentinel in words and gives units only to positive limits.
+#[test]
+fn preview_size_system_info_distinguishes_unlimited_and_pixel_caps() {
+    crate::i18n::set_language(crate::i18n::Locale::En);
+    let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+    for (limit, expected) in [(-1, "37% / No pixel limit"), (1700, "37% / 1700 px")] {
+        app.run("app.previewSize", json!({"percent":37,"pixelLimit":limit})).unwrap();
+        let info = app.run("app.systemInfo", json!({"open":false})).unwrap();
+        let row = info.as_array().unwrap().iter().find(|r| r["label"] == "Preview size").unwrap();
+        assert_eq!(row["value"], expected);
+    }
+}
+
+/// The controls fit inside a narrow dialog across locales, including English fallback.
+#[test]
+fn preview_size_localized_controls_fit_at_normal_and_high_scaling() {
+    use std::time::Duration;
+    for &language in crate::i18n::Locale::ALL {
+        crate::i18n::set_language(language);
+        for scale in [1.0, 2.25] {
+            for theme in [crate::theme::ThemeKind::Charcoal, crate::theme::ThemeKind::Paper] {
+                let mut app = LightcraftApp::new(lightcraft_engine::Session::new(), Services::default());
+                app.ui.language = language;
+                app.ui.settings.select_theme(theme);
+                let mut h = crate::headless::Headless::new(app, [960.0, 720.0], scale);
+                let r = h.request("engine.execute", json!({"command": "app.settings", "params": {"tab": "performance"}}), Duration::from_secs(20));
+                assert_eq!(r["ok"], true, "{r}");
+                let widgets = h.request("ui.widgets", json!({}), Duration::from_secs(20));
+                for id in ["slider:settingsPreviewPercent", "field:settingsPreviewPixels"] {
+                    let widget = widgets["result"].as_array().unwrap().iter().find(|w| w["id"] == id).unwrap();
+                    let rect = widget["rect"].as_array().unwrap();
+                    let (x, y, w, hh) = (rect[0].as_f64().unwrap(), rect[1].as_f64().unwrap(), rect[2].as_f64().unwrap(), rect[3].as_f64().unwrap());
+                    assert!(x >= 0.0 && y >= 0.0 && x + w <= 960.1 && y + hh <= 720.1, "{language:?}/{theme:?}/{scale}/{id}: {rect:?}");
+                }
+            }
+        }
+    }
+    crate::i18n::set_language(crate::i18n::Locale::En);
+}

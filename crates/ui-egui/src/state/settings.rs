@@ -337,9 +337,6 @@ impl EditFile {
     }
 }
 
-/// Preview size limits offered in Settings → Performance (0 = Automatic).
-pub const PREVIEW_LIMITS: [u32; 5] = [0, 1600, 2560, 3840, 5120];
-
 /// Hot pixel limits offered in Settings → Performance (percent of a raw's photosites), and the default.
 pub const HOT_PIXEL_LIMITS: [f32; 5] = [0.05, 0.1, 0.2, 0.5, 1.0];
 pub const HOT_PIXEL_LIMIT_DEFAULT: f32 = 0.2;
