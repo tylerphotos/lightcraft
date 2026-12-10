@@ -43,3 +43,53 @@ pub fn command(app: &mut LightcraftApp, params: &Value) -> Result<Value, String>
     app.ui.settings.preview_limit = limit;
     Ok(value(&app.ui.settings))
 }
+
+/// Preview percentage slider, named for accessibility and registered for real-input automation.
+pub fn percent_slider(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    use lightcraft_develop::controls::{ControlSpec, Section, Track};
+    const PERCENT: ControlSpec = ControlSpec {
+        id: "settingsPreviewPercent",
+        label: "Preview size",
+        section: Section::Light,
+        min: 0.0,
+        max: 100.0,
+        default: 100.0,
+        step: 1.0,
+        decimals: 0,
+        track: Track::Plain,
+    };
+    let label = format!("{} (%)", crate::i18n::tr("Preview size"));
+    let out = crate::widgets::slider(ui, &PERCENT, f64::from(app.ui.settings.preview_percent), true, Some(&label));
+    if let Some(value) = out.value {
+        let percent = PERCENT.clamp(value).round() as u32;
+        let _ = app.run("app.previewSize", json!({"percent": percent}));
+    }
+}
+
+/// Editable pixel cap. Return/Tab commits, Escape cancels, invalid text leaves the
+/// active preference intact and shows a localized correction.
+pub fn pixel_field(app: &mut LightcraftApp, ui: &mut egui::Ui) {
+    const WIDGET: &str = "field:settingsPreviewPixels";
+    let memo = egui::Id::unique(WIDGET).with("value");
+    let limit = pixel_limit(&app.ui.settings);
+    let current = limit.to_string();
+    let mut text = if crate::text_field::was_editing(ui.ctx(), WIDGET) {
+        ui.data(|d| d.get_temp::<(i64, String)>(memo).filter(|(saved, _)| *saved == limit).map(|(_, text)| text)).unwrap_or(current)
+    } else {
+        current
+    };
+    let response = crate::text_field::TextField::singleline(WIDGET, &mut text)
+        .label(crate::i18n::tr("Pixel limit"))
+        .width(100.0_f32.min(ui.available_width()))
+        .select_on_focus(true)
+        .show(ui);
+    if response.committed() {
+        let parsed = text.trim().parse::<i64>().ok();
+        if let Some(n) = parsed.filter(|n| *n == -1 || (1..=i64::from(u32::MAX)).contains(n)) {
+            let _ = app.run("app.previewSize", json!({"pixelLimit": n}));
+        } else {
+            app.toast(ui.ctx(), crate::i18n::tr("Enter a positive pixel limit, or -1 for no limit."));
+        }
+    }
+    ui.data_mut(|d| d.insert_temp(memo, (pixel_limit(&app.ui.settings), text)));
+}
